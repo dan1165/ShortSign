@@ -39,18 +39,6 @@ struct RootView: View {
                     }
                 }
             }
-            .fileImporter(
-                isPresented: $isPicking,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    model.add(urls)
-                case .failure(let error):
-                    model.error = error.localizedDescription
-                }
-            }
             .onOpenURL { url in
                 if url.isFileURL {
                     model.add([url])
@@ -122,6 +110,18 @@ struct RootView: View {
                 Label("Choose Shortcut Files", systemImage: "doc.badge.plus")
             }
             .disabled(model.isSigning || model.isDownloading)
+            .sheet(isPresented: $isPicking) {
+                DocumentPicker(
+                    onPick: { urls in
+                        isPicking = false
+                        model.add(urls)
+                    },
+                    onCancel: {
+                        isPicking = false
+                    }
+                )
+                .ignoresSafeArea()
+            }
             HStack(spacing: 8) {
                 TextField("https://example.com/My.shortcut", text: $model.urlText)
                     .keyboardType(.URL)
