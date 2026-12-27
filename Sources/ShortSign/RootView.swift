@@ -435,15 +435,15 @@ private final class LimitedDownload: NSObject, URLSessionDataDelegate, @unchecke
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
-        lock.lock()
-        self.session = session
-        lock.unlock()
+        lock.withLock {
+            self.session = session
+        }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                lock.lock()
-                self.continuation = continuation
-                lock.unlock()
+                lock.withLock {
+                    self.continuation = continuation
+                }
                 session.dataTask(with: request).resume()
             }
         } onCancel: {
@@ -452,9 +452,7 @@ private final class LimitedDownload: NSObject, URLSessionDataDelegate, @unchecke
     }
 
     private func cancel() {
-        lock.lock()
-        let session = self.session
-        lock.unlock()
+        let session = lock.withLock { self.session }
         session?.invalidateAndCancel()
     }
 
