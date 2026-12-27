@@ -177,15 +177,19 @@ NEO_INTERNAL_API uint64_t internal_do_not_call_neo_aa_archive_header_key_pos_in_
 }
 
 NEO_INTERNAL_API size_t internal_do_not_call_neo_aa_archive_item_encoded_data_size_for_encoded_data(size_t maxSize, uint8_t *data) {
-    uint32_t *dumbHack = *(uint32_t **)&data;
-    uint32_t headerMagic = dumbHack[0];
+    if (!data || maxSize < 6) {
+        NEO_AA_LogError("archive item is too small\n");
+        return 0;
+    }
+    uint32_t headerMagic;
+    memcpy(&headerMagic, data, sizeof(headerMagic));
     if (headerMagic != AAR_MAGIC && headerMagic != YAA_MAGIC) { /* AA01/YAA1 */
         NEO_AA_LogError("data is not raw header (compression not yet supported)\n");
         return 0;
     }
-    size_t encodedHeaderSize = (dumbHack[1] & 0xffff);
+    size_t encodedHeaderSize = (size_t)data[4] | ((size_t)data[5] << 8);
     size_t archiveItemSize = encodedHeaderSize;
-    if (maxSize < encodedHeaderSize) {
+    if (encodedHeaderSize < 6 || maxSize < encodedHeaderSize) {
         NEO_AA_LogError("header size is larger than maxSize\n");
         return 0;
     }
@@ -198,7 +202,13 @@ NEO_INTERNAL_API size_t internal_do_not_call_neo_aa_archive_item_encoded_data_si
     int fieldCount = header->fieldCount;
     for (int i = 0; i < fieldCount; i++) {
         if (neo_aa_header_get_field_type(header, i) == NEO_AA_FIELD_TYPE_BLOB) {
-            archiveItemSize += neo_aa_header_get_field_key_uint(header, i);
+            size_t blobSize = (size_t)neo_aa_header_get_field_key_uint(header, i);
+            if (blobSize > maxSize - archiveItemSize) {
+                neo_aa_header_destroy_nozero(header);
+                NEO_AA_LogError("archive item blob size exceeds input\n");
+                return 0;
+            }
+            archiveItemSize += blobSize;
         }
     }
     neo_aa_header_destroy_nozero(header);

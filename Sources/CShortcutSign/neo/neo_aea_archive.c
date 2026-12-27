@@ -16,6 +16,7 @@
 #include "libNeoAppleArchive.h"
 #include "libNeoAppleArchive_internal.h"
 #include "neo_aea_archive.h"
+#include <stdint.h>
 // can't do anything about imported submodules
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wstrict-prototypes"
@@ -479,19 +480,29 @@ NEO_INTERNAL_API void *segment_key(uint8_t* clusterKey, int idx, size_t keySize)
 }
 
 NEO_INTERNAL_API struct aea_segment_header new_partial_segment(uint8_t* decryptedSegment, int checksumAlgorithm) {
-    size_t checksumSize = checksumSizes[checksumAlgorithm];
-    struct aea_old_segment_header* tmp = (struct aea_old_segment_header*)decryptedSegment;
-    struct aea_segment_header segment = {
-        .originalSize = tmp->originalSize,
-        .compressedSize = tmp->compressedSize
-    };
-    
-    void *tmpBuf;
-    if (!alloc_memcpy(&tmpBuf, &decryptedSegment[8], checksumSize)) {
-        NEO_AA_ErrorHeapAlloc();
-        return (struct aea_segment_header){0};
+    struct aea_segment_header zero = (struct aea_segment_header){0};
+    if (!decryptedSegment || checksumAlgorithm < 0 || checksumAlgorithm > 2) {
+        return zero;
     }
-    segment.hash = tmpBuf;
+    size_t checksumSize = checksumSizes[checksumAlgorithm];
+    uint32_t originalSize = 0, compressedSize = 0;
+    memcpy(&originalSize, decryptedSegment, 4);
+    memcpy(&compressedSize, decryptedSegment + 4, 4);
+    struct aea_segment_header segment = {
+        .originalSize = originalSize,
+        .compressedSize = compressedSize
+    };
+
+    if (checksumSize == 0) {
+        segment.hash = NULL;
+    } else {
+        void *tmpBuf = NULL;
+        if (!alloc_memcpy(&tmpBuf, &decryptedSegment[8], checksumSize)) {
+            NEO_AA_ErrorHeapAlloc();
+            return zero;
+        }
+        segment.hash = tmpBuf;
+    }
 
     /* to be initialized later */
     segment.segmentData = NULL;
@@ -504,8 +515,12 @@ NEO_INTERNAL_API struct aea_segment_header new_partial_segment(uint8_t* decrypte
 NEO_INTERNAL_API struct aea_cluster_header new_partial_cluster(uint8_t* decryptedCluster, uint8_t* segmentMACs, int numSegments, int checksumAlgorithm) {
     struct aea_cluster_header cluster = (struct aea_cluster_header){0},
         errorCluster = cluster;
+    if (!decryptedCluster || !segmentMACs || numSegments <= 0 ||
+        numSegments > 1048576 || checksumAlgorithm < 0 || checksumAlgorithm > 2) {
+        return errorCluster;
+    }
     size_t segmentHeaderSize = checksumSizes[checksumAlgorithm] + 8;
-    cluster.segments = malloc(numSegments * sizeof(struct aea_segment_header));
+    cluster.segments = calloc((size_t)numSegments, sizeof(struct aea_segment_header));
     if (!cluster.segments) {
         NEO_AA_ErrorHeapAlloc();
         return errorCluster;
@@ -514,7 +529,11 @@ NEO_INTERNAL_API struct aea_cluster_header new_partial_cluster(uint8_t* decrypte
     for (int i = 0; i < numSegments; i++) {
         struct aea_segment_header segment = new_partial_segment(decryptedCluster, checksumAlgorithm);
         if (!memcmp(&segment, &emptySegment, sizeof(struct aea_segment_header))) {
-            // TODO: MEMORY LEAK: free segment
+            for (int j = 0; j < i; j++) {
+                free(cluster.segments[j].hash);
+                free(cluster.segments[j].segmentData);
+            }
+            free(cluster.segments);
             return errorCluster;
         }
         decryptedCluster += segmentHeaderSize;
@@ -533,119 +552,252 @@ NEO_INTERNAL_API struct aea_cluster_header new_partial_cluster(uint8_t* decrypte
 
 NeoAEAArchive neo_aea_with_encoded_data_nocopy(uint8_t *encodedData, size_t encodedDataSize) {
     NEO_AA_NullParamAssert(encodedData);
+    if (encodedDataSize < 12) {
+        NEO_AA_LogError("AEA file is too small\n");
+        return NULL;
+    }
     NeoAEAArchive aea = calloc(1, sizeof(struct aea_archive));
     if (!aea) {
         NEO_AA_ErrorHeapAlloc();
-        return 0;
+        return NULL;
     }
     memcpy(aea, encodedData, 12);
+    size_t remaining = encodedDataSize - 12;
     uint8_t *buf = encodedData + 12;
-    void *data = NULL;
-    if (!alloc_memcpy(&data, buf, aea->authDataSize)) {
-	    free(aea);
-        return NULL;
-    }
-    aea->authData = data;
-    buf += aea->authDataSize;
-    size_t size;
-    switch (aea->profileID) {
-        case NEO_AEA_PROFILE_HKDF_SHA256_HMAC_NONE_ECDSA_P256:
-            size = 128;
-            break;
-        case NEO_AEA_PROFILE_HKDF_SHA256_AESCTR_HMAC_SYMMETRIC_ECDSA_P256:
-        case NEO_AEA_PROFILE_HKDF_SHA256_AESCTR_HMAC_ECDHE_P256_ECDSA_P256:
-            size = 160;
-            break;
-        default:
-            size = 0;
-            break;
-    }
-    if (!alloc_memcpy(&data, buf, size)) {
+    if (aea->authDataSize > remaining) {
+        NEO_AA_LogError("AEA auth data exceeds file size\n");
         free(aea);
         return NULL;
     }
-    aea->signature = data;
-    buf += size;
-    switch (aea->profileID) {
-        case NEO_AEA_PROFILE_HKDF_SHA256_HMAC_NONE_ECDSA_P256:
-            size = 32;
-            break;
-        case NEO_AEA_PROFILE_HKDF_SHA256_AESCTR_HMAC_ECDHE_P256_NONE:
-        case NEO_AEA_PROFILE_HKDF_SHA256_AESCTR_HMAC_ECDHE_P256_ECDSA_P256:
-            size = 65;
-            break;
-        default:
-            size = 0;
-            break;
-    }
-    if (!alloc_memcpy(&data, buf, size)) {
-        free(aea);
-        return NULL;
-    };
-    aea->profileDependent = data;
-    buf += size;
-    memcpy((char *)aea + offsetof(struct aea_archive, keyDerivationSalt), buf, 0x90);
-    buf += 0x90;
-    aea->clusterDataLen = encodedDataSize - (buf - encodedData);
-    // EXPENSIVE: copies all clusters
-    if (IS_ENCRYPTED(aea->profileID)) {
-        if (!alloc_memcpy(&data, buf, aea->clusterDataLen)) {
+    if (aea->authDataSize) {
+        void *data = NULL;
+        if (!alloc_memcpy(&data, buf, aea->authDataSize)) {
             free(aea);
             return NULL;
         }
-        aea->encryptedClusters = data;
+        aea->authData = data;
+    }
+    buf += aea->authDataSize;
+    remaining -= aea->authDataSize;
+
+    size_t signatureSize;
+    switch (aea->profileID) {
+        case NEO_AEA_PROFILE_HKDF_SHA256_HMAC_NONE_ECDSA_P256:
+            signatureSize = 128;
+            break;
+        case NEO_AEA_PROFILE_HKDF_SHA256_AESCTR_HMAC_SYMMETRIC_ECDSA_P256:
+        case NEO_AEA_PROFILE_HKDF_SHA256_AESCTR_HMAC_ECDHE_P256_ECDSA_P256:
+            signatureSize = 160;
+            break;
+        default:
+            signatureSize = 0;
+            break;
+    }
+    if (signatureSize > remaining) {
+        NEO_AA_LogError("AEA signature exceeds file size\n");
+        free(aea->authData);
+        free(aea);
+        return NULL;
+    }
+    if (signatureSize) {
+        void *data = NULL;
+        if (!alloc_memcpy(&data, buf, signatureSize)) {
+            free(aea->authData);
+            free(aea);
+            return NULL;
+        }
+        aea->signature = data;
+    }
+    buf += signatureSize;
+    remaining -= signatureSize;
+
+    size_t profileDependentSize;
+    switch (aea->profileID) {
+        case NEO_AEA_PROFILE_HKDF_SHA256_HMAC_NONE_ECDSA_P256:
+            profileDependentSize = 32;
+            break;
+        case NEO_AEA_PROFILE_HKDF_SHA256_AESCTR_HMAC_ECDHE_P256_NONE:
+        case NEO_AEA_PROFILE_HKDF_SHA256_AESCTR_HMAC_ECDHE_P256_ECDSA_P256:
+            profileDependentSize = 65;
+            break;
+        default:
+            profileDependentSize = 0;
+            break;
+    }
+    if (profileDependentSize > remaining) {
+        NEO_AA_LogError("AEA profile data exceeds file size\n");
+        free(aea->signature);
+        free(aea->authData);
+        free(aea);
+        return NULL;
+    }
+    if (profileDependentSize) {
+        void *data = NULL;
+        if (!alloc_memcpy(&data, buf, profileDependentSize)) {
+            free(aea->signature);
+            free(aea->authData);
+            free(aea);
+            return NULL;
+        }
+        aea->profileDependent = data;
+    }
+    buf += profileDependentSize;
+    remaining -= profileDependentSize;
+
+    if (remaining < 0x90) {
+        NEO_AA_LogError("AEA root header is truncated\n");
+        free(aea->profileDependent);
+        free(aea->signature);
+        free(aea->authData);
+        free(aea);
+        return NULL;
+    }
+    memcpy((char *)aea + offsetof(struct aea_archive, keyDerivationSalt), buf, 0x90);
+    buf += 0x90;
+    remaining -= 0x90;
+    size_t clusterDataLen = remaining;
+
+    // EXPENSIVE: copies all clusters
+    if (IS_ENCRYPTED(aea->profileID)) {
+        aea->clusterDataLen = clusterDataLen;
+        if (remaining) {
+            void *data = NULL;
+            if (!alloc_memcpy(&data, buf, remaining)) {
+                free(aea->profileDependent);
+                free(aea->signature);
+                free(aea->authData);
+                free(aea);
+                return NULL;
+            }
+            aea->encryptedClusters = data;
+        }
         aea->isEncrypted = true;
     } else {
         aea->isEncrypted = false;
         struct aea_root_header* rootHeader = &aea->rootHeader;
-        size_t off = 0, 
-               clusterSize = sizeof(struct aea_cluster_header) * 10, 
-               segmentHeaderSize = 8 + checksumSizes[rootHeader->checksumAlgorithm];
-        int i = 0;
-        aea->clusters = malloc(clusterSize);
-        if (!aea->clusters) {
-            NEO_AA_ErrorHeapAlloc();
+        if (rootHeader->checksumAlgorithm > 2) {
+            NEO_AA_LogError("Invalid AEA checksum algorithm\n");
+            free(aea->profileDependent);
+            free(aea->signature);
+            free(aea->authData);
             free(aea);
             return NULL;
         }
+        uint32_t segmentsPerCluster = rootHeader->segmentsPerCluster;
+        size_t checksumSize = checksumSizes[rootHeader->checksumAlgorithm];
+        size_t segmentHeaderSize = 8 + checksumSize;
+        if (segmentsPerCluster == 0 ||
+            segmentsPerCluster > 1048576 ||
+            segmentsPerCluster > SIZE_MAX / segmentHeaderSize ||
+            segmentsPerCluster > (SIZE_MAX / 0x20) - 1) {
+            NEO_AA_LogError("Invalid AEA segments per cluster\n");
+            free(aea->profileDependent);
+            free(aea->signature);
+            free(aea->authData);
+            free(aea);
+            return NULL;
+        }
+        size_t headersTotal = (size_t)segmentsPerCluster * segmentHeaderSize;
+        size_t macsTotal = 0x20 * (1 + (size_t)segmentsPerCluster);
+        if (headersTotal > SIZE_MAX - macsTotal) {
+            free(aea->profileDependent);
+            free(aea->signature);
+            free(aea->authData);
+            free(aea);
+            return NULL;
+        }
+        size_t perClusterHeaderBytes = headersTotal + macsTotal;
+        size_t clustersCapacity = 10;
+        aea->clusters = calloc(clustersCapacity, sizeof(struct aea_cluster_header));
+        if (!aea->clusters) {
+            NEO_AA_ErrorHeapAlloc();
+            free(aea->profileDependent);
+            free(aea->signature);
+            free(aea->authData);
+            free(aea);
+            return NULL;
+        }
+        aea->numClusters = 0;
         aea->innerDataLen = 0;
-        // no known number of clusters, so iterate until we reach the end
-        while (off < aea->clusterDataLen) {
-            // make new cluster struct (data field in segments not filled in)
+        size_t off = 0;
+        while (off < clusterDataLen) {
+            if (perClusterHeaderBytes > clusterDataLen - off) {
+                NEO_AA_LogError("AEA cluster headers exceed file size\n");
+                goto fail_clusters;
+            }
             struct aea_cluster_header cluster = new_partial_cluster(
-                &buf[off], 
-                &buf[off + (segmentHeaderSize * rootHeader->segmentsPerCluster)], 
-                rootHeader->segmentsPerCluster, 
+                &buf[off],
+                &buf[off + headersTotal],
+                (int)segmentsPerCluster,
                 rootHeader->checksumAlgorithm
             );
-            off += segmentHeaderSize * rootHeader->segmentsPerCluster  // segment headers
-                +  0x20 * (1 + rootHeader->segmentsPerCluster); // HMACs
-            
-            for (size_t j = 0; j < rootHeader->segmentsPerCluster; j++) {
+            if (!cluster.segments) {
+                NEO_AA_LogError("Failed to parse AEA cluster\n");
+                goto fail_clusters;
+            }
+            off += perClusterHeaderBytes;
+            for (size_t j = 0; j < segmentsPerCluster; j++) {
                 struct aea_segment_header* segment = &cluster.segments[j];
-                // EXPENSIVE -- up to 1 MB copied per segment!
-                void* tmp;
-                alloc_memcpy(&tmp, &buf[off], segment->compressedSize);
-                segment->segmentData = tmp;
-                // all fields in segment are now fully setup, we can move to next segment
-                off += segment->compressedSize; // segment data
-                aea->innerDataLen += segment->originalSize;
-            }
-            aea->clusters[i++] = cluster;
-            if (i == (clusterSize / sizeof(struct aea_cluster_header))) {
-                clusterSize *= 2;
-                aea->clusters = realloc(aea->clusters, clusterSize);
-                if (!aea->clusters) {
-                    NEO_AA_ErrorHeapAlloc();
-                    free(aea);
-                    return NULL;
+                if (segment->compressedSize > clusterDataLen - off ||
+                    segment->originalSize > SIZE_MAX - aea->innerDataLen) {
+                    NEO_AA_LogError("AEA segment size exceeds file size\n");
+                    for (size_t k = 0; k < segmentsPerCluster; k++) {
+                        free(cluster.segments[k].hash);
+                        free(cluster.segments[k].segmentData);
+                    }
+                    free(cluster.segments);
+                    goto fail_clusters;
                 }
+                aea->innerDataLen += segment->originalSize;
+                if (segment->compressedSize) {
+                    void *tmp = NULL;
+                    if (!alloc_memcpy(&tmp, &buf[off], segment->compressedSize)) {
+                        for (size_t k = 0; k < segmentsPerCluster; k++) {
+                            free(cluster.segments[k].hash);
+                            free(cluster.segments[k].segmentData);
+                        }
+                        free(cluster.segments);
+                        goto fail_clusters;
+                    }
+                    segment->segmentData = tmp;
+                }
+                off += segment->compressedSize;
             }
-            // off == next cluster header offset
+            if (aea->numClusters == clustersCapacity) {
+                size_t newCapacity = clustersCapacity * 2;
+                struct aea_cluster_header *grown = realloc(aea->clusters, newCapacity * sizeof(struct aea_cluster_header));
+                if (!grown) {
+                    NEO_AA_ErrorHeapAlloc();
+                    for (size_t k = 0; k < segmentsPerCluster; k++) {
+                        free(cluster.segments[k].hash);
+                        free(cluster.segments[k].segmentData);
+                    }
+                    free(cluster.segments);
+                    goto fail_clusters;
+                }
+                aea->clusters = grown;
+                clustersCapacity = newCapacity;
+            }
+            aea->clusters[aea->numClusters++] = cluster;
         }
-        aea->numClusters = i;
     }
     return aea;
+
+fail_clusters:
+    for (size_t i = 0; i < aea->numClusters; i++) {
+        struct aea_cluster_header *cluster = &aea->clusters[i];
+        for (size_t j = 0; j < aea->rootHeader.segmentsPerCluster; j++) {
+            free(cluster->segments[j].hash);
+            free(cluster->segments[j].segmentData);
+        }
+        free(cluster->segments);
+    }
+    free(aea->clusters);
+    free(aea->profileDependent);
+    free(aea->signature);
+    free(aea->authData);
+    free(aea);
+    return NULL;
 }
 
 NeoAEAArchive neo_aea_archive_with_encoded_data_nocopy(uint8_t *encodedData, size_t encodedDataSize) {
@@ -1028,7 +1180,13 @@ uint8_t *neo_aea_extract_data(
     }
     // use aea->clusters, aea->numClusters and aea->innerDataLen from now on, as they are now decrypted and set
 
-    uint8_t *aeaData = malloc(aea->innerDataLen); // TODO: MEMORY LEAK
+    if (aea->innerDataLen == 0) {
+        if (size) {
+            *size = 0;
+        }
+        return NULL;
+    }
+    uint8_t *aeaData = malloc(aea->innerDataLen);
     if (!aeaData) {
         NEO_AA_ErrorHeapAlloc();
         return NULL;
@@ -1036,12 +1194,21 @@ uint8_t *neo_aea_extract_data(
     size_t dataOffset = 0, outBufferSize = 0;
     for (size_t i = 0; i < aea->numClusters; i++) {
         struct aea_segment_header *segmentHeaders = aea->clusters[i].segments;
+        if (!segmentHeaders) {
+            free(aeaData);
+            return NULL;
+        }
         /* Get data (segment 0 decompressed data + segment 1 decompressed data + etc...) */
         for (uint32_t j = 0; j < rootHeader->segmentsPerCluster; j++) {
             struct aea_segment_header* curSegmentHeader = &segmentHeaders[j];
             if (curSegmentHeader->compressedSize == 0) {
                 // empty segments, no more data to decompress
                 goto end;
+            }
+            if ((size_t)curSegmentHeader->originalSize > aea->innerDataLen - dataOffset) {
+                NEO_AA_LogError("AEA segment exceeds declared data size\n");
+                free(aeaData);
+                return NULL;
             }
             size_t decompressedBytes = 0;
             /*
@@ -1062,6 +1229,11 @@ uint8_t *neo_aea_extract_data(
              */
             if ((compressionAlgo == NEO_AEA_COMPRESSION_NONE) || curSegmentHeader->compressedSize == curSegmentHeader->originalSize) {
                 /* No compression */
+                if (curSegmentHeader->compressedSize > aea->innerDataLen - dataOffset) {
+                    NEO_AA_LogError("AEA segment exceeds declared data size\n");
+                    free(aeaData);
+                    return NULL;
+                }
                 decompressedBytes = curSegmentHeader->compressedSize;
                 /* copy entire segment data buffer to aeaData */
                 memcpy(
@@ -1112,6 +1284,11 @@ uint8_t *neo_aea_extract_data(
             } else {
                 /* Not yet supported */
                 NEO_AA_LogErrorF("Compression algorithm '%c' not yet supported\n", compressionAlgo);
+                free(aeaData);
+                return NULL;
+            }
+            if (decompressedBytes > aea->innerDataLen - dataOffset) {
+                NEO_AA_LogError("AEA segment output exceeds declared data size\n");
                 free(aeaData);
                 return NULL;
             }

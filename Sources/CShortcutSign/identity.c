@@ -171,8 +171,8 @@ int shorts_create_identity(
         goto done;
     }
 
-    rootName = make_name("ShortSign Self-Signed Root");
-    leafName = make_name("ShortSign Shortcut Signing");
+    rootName = make_name("ShortSign Device Root");
+    leafName = make_name("ShortSign Device Signing");
     if (!rootName || !leafName) {
         goto done;
     }

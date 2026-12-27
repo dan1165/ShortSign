@@ -30,11 +30,24 @@ After importing, open the shortcut in Shortcuts and use **Share → Copy iCloud
 Link**. Recipients do not need the ShortSign certificate — Shortcuts uploads its
 own Apple-signed copy.
 
+## Upgrading from older releases
+
+Releases up to 1.0.8 shipped a single shared signing certificate named
+`ShortSign Self-Signed Root`, and 1.0.9 generated a per-install certificate with
+that same name. Newer releases create a per-install `ShortSign Device Root`
+instead.
+
+If you trusted an older ShortSign certificate, remove it from
+Settings › General › About › Certificate Trust Settings, delete the old
+profile, then install and trust the new certificate shown in ShortSign.
+
 ## Limits
 
 - Direct file sharing is self-signed and per-device.
-- The signing key and certificate are generated on this device. Reinstalling the
-  app creates a new identity, so install and trust the new certificate.
+- The signing key and certificate are generated on this device and excluded
+  from backups. Reinstalling the app or moving to a new device creates a new
+  identity, so install and trust the new certificate.
+- Shortcuts up to 256 MB are supported.
 - iOS 17+.
 
 ## Build
@@ -43,7 +56,13 @@ GitHub Actions (`macos-26-intel`, xtool, Xcode 26) builds an unsigned IPA on
 every push to `main` and publishes a release. Local Linux builds need an Xcode
 SDK; use `./tools/local-build.sh` to build with the latest release version.
 
+The C signing/extraction core builds on Linux too. Run `./tests/run.sh` to
+execute the sign/extract round-trip and malformed-input tests under
+AddressSanitizer and UndefinedBehaviorSanitizer.
+
 ## Credits
 
 libshortcutsign and libNeoAppleArchive by 0xilis (MIT), lzfse (BSD-3, Apple),
-libzbitmap (MIT, Corellium), OpenSSL (Apache-2.0). Licenses are in `Licenses/`.
+libzbitmap (MIT, Corellium), OpenSSL 3.4.1 (Apache-2.0; prebuilt iOS
+`libcrypto.a` from 0xilis/shortcut-sign's `ios-support`). Licenses are in
+`Licenses/`.

@@ -63,9 +63,9 @@ struct SettingsView: View {
     private var status: String {
         switch trusted {
         case true:
-            "Installed"
+            "Trusted"
         case false:
-            "Not installed"
+            "Not trusted"
         case nil:
             "Checking…"
         }

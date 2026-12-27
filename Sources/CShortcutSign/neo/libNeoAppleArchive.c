@@ -59,9 +59,13 @@ void neo_aa_archive_item_add_blob_data(NeoAAArchiveItem item, char *data, size_t
         free(encodedBlobData);
     }
     encodedBlobData = malloc(dataSize);
-    for (size_t i = 0; i < dataSize; i++) {
-        encodedBlobData[i] = data[i];
+    if (!encodedBlobData) {
+        NEO_AA_ErrorHeapAlloc();
+        item->encodedBlobData = NULL;
+        item->encodedBlobDataSize = 0;
+        return;
     }
+    memcpy(encodedBlobData, data, dataSize);
     item->encodedBlobData = encodedBlobData;
     item->encodedBlobDataSize = dataSize;
 }
@@ -155,9 +159,14 @@ void neo_aa_archive_plain_destroy(NeoAAArchivePlain plainArchive) {
 }
 
 void neo_aa_archive_item_list_destroy_nozero(NeoAAArchiveItem *items, int itemCount) {
-    NEO_AA_NullParamAssert(items);
+    if (!items) {
+        return;
+    }
     for (int i = 0; i < itemCount; i++) {
         NeoAAArchiveItem archiveItem = items[i];
+        if (!archiveItem) {
+            continue;
+        }
         neo_aa_header_destroy_nozero(archiveItem->header);
         free(archiveItem->encodedBlobData);
         free(archiveItem);
@@ -315,15 +324,19 @@ void neo_aa_archive_item_destroy_nozero(NeoAAArchiveItem item) {
 }
 
 NeoAAArchiveItem neo_aa_archive_item_create_with_encoded_data(size_t encodedSize, uint8_t *data) {
+    if (!data || encodedSize < 6) {
+        NEO_AA_LogError("archive item is too small\n");
+        return NULL;
+    }
     /* Get the header size */
-    uint32_t *dumbHack = *(uint32_t **)&data;
-    uint32_t headerMagic = dumbHack[0];
+    uint32_t headerMagic;
+    memcpy(&headerMagic, data, sizeof(headerMagic));
     if (headerMagic != AAR_MAGIC && headerMagic != YAA_MAGIC) { /* AA01/YAA1 */
         NEO_AA_LogError("data is not raw header (compression not yet supported)\n");
         return NULL;
     }
-    size_t encodedHeaderSize = (dumbHack[1] & 0xffff);
-    if (encodedSize < encodedHeaderSize) {
+    size_t encodedHeaderSize = (size_t)data[4] | ((size_t)data[5] << 8);
+    if (encodedHeaderSize < 6 || encodedSize < encodedHeaderSize) {
         NEO_AA_LogError("header size is larger than encoded item size\n");
         return NULL;
     }
@@ -335,6 +348,7 @@ NeoAAArchiveItem neo_aa_archive_item_create_with_encoded_data(size_t encodedSize
     NeoAAArchiveItem item = neo_aa_archive_item_create_with_header(header);
     if (!item) {
         NEO_AA_LogError("failed to create item\n");
+        neo_aa_header_destroy_nozero(header);
         return NULL;
     }
     if (encodedSize == encodedHeaderSize) {
@@ -345,31 +359,58 @@ NeoAAArchiveItem neo_aa_archive_item_create_with_encoded_data(size_t encodedSize
     uint8_t *blobData = data + encodedHeaderSize;
     size_t blobDataSize = encodedSize - encodedHeaderSize;
     neo_aa_archive_item_add_blob_data(item, (char *)blobData, blobDataSize);
+    if (item->encodedBlobDataSize != blobDataSize) {
+        NEO_AA_LogError("failed to allocate item blob data\n");
+        neo_aa_archive_item_destroy_nozero(item);
+        return NULL;
+    }
     return item;
 }
 
 NeoAAArchivePlain neo_aa_archive_plain_create_with_encoded_data(size_t encodedSize, uint8_t *data) {
+    if (!data || !encodedSize) {
+        return NULL;
+    }
     NeoAAArchiveItem *itemList = 0;
     int itemCount = 0;
     size_t maxSize = encodedSize;
-    uint64_t position = 0;
+    size_t position = 0;
     while (position < encodedSize) {
-        itemCount++;
-        NeoAAArchiveItem *itemListNewPtr = realloc(itemList, sizeof(NeoAAArchiveItem) * itemCount);
-        if (!itemListNewPtr) {
-            free(itemList);
-            NEO_AA_ErrorHeapAlloc();
+        if (maxSize < 6) {
+            if (itemList) {
+                neo_aa_archive_item_list_destroy_nozero(itemList, itemCount);
+            }
+            NEO_AA_LogError("archive item is too small\n");
             return NULL;
         }
-        itemList = itemListNewPtr;
         size_t currentHeaderSize = internal_do_not_call_neo_aa_archive_item_encoded_data_size_for_encoded_data(maxSize, data + position);
-        if (!currentHeaderSize) {
-            free(itemList);
+        if (!currentHeaderSize || currentHeaderSize > maxSize) {
+            if (itemList) {
+                neo_aa_archive_item_list_destroy_nozero(itemList, itemCount);
+            }
             NEO_AA_LogError("failed to get header size\n");
             return NULL;
         }
         NeoAAArchiveItem item = neo_aa_archive_item_create_with_encoded_data(currentHeaderSize, data + position);
-        itemList[itemCount - 1] = item;
+        if (!item) {
+            if (itemList) {
+                neo_aa_archive_item_list_destroy_nozero(itemList, itemCount);
+            }
+            NEO_AA_LogError("failed to create archive item\n");
+            return NULL;
+        }
+        NeoAAArchiveItem *itemListNewPtr = realloc(itemList, sizeof(NeoAAArchiveItem) * (itemCount + 1));
+        if (!itemListNewPtr) {
+            neo_aa_archive_item_destroy_nozero(item);
+            if (itemList) {
+                neo_aa_archive_item_list_destroy_nozero(itemList, itemCount);
+            }
+            NEO_AA_ErrorHeapAlloc();
+            return NULL;
+        }
+        itemList = itemListNewPtr;
+        itemList[itemCount] = item;
+        itemCount++;
         position += currentHeaderSize;
         maxSize = encodedSize - position;
     }

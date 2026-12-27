@@ -84,18 +84,19 @@ void neo_aa_header_destroy_nozero(NeoAAHeader header) {
 }
 
 NeoAAHeader neo_aa_header_create_with_encoded_data(size_t encodedSize, uint8_t *data) {
-    uint32_t *dumbHack = *(uint32_t **)&data;
-    uint32_t headerMagic = dumbHack[0];
+    if (!data || encodedSize < 6) {
+        NEO_AA_LogError("encodedSize too small\n");
+        return NULL;
+    }
+    uint32_t headerMagic;
+    memcpy(&headerMagic, data, sizeof(headerMagic));
     if (headerMagic != AAR_MAGIC && headerMagic != YAA_MAGIC) { /* AA01/YAA1 */
         NEO_AA_LogError("data is not raw header\n");
         return NULL;
     }
-    if ((dumbHack[1] & 0xffff) != encodedSize) {
+    size_t declaredSize = (size_t)data[4] | ((size_t)data[5] << 8);
+    if (declaredSize != encodedSize) {
         NEO_AA_LogError("encodedSize mismatch\n");
-        return NULL;
-    }
-    if (encodedSize < 6) {
-        NEO_AA_LogError("encodedSize too small\n");
         return NULL;
     }
     NeoAAHeader header = malloc(sizeof(struct neo_aa_header_impl));
@@ -103,7 +104,13 @@ NeoAAHeader neo_aa_header_create_with_encoded_data(size_t encodedSize, uint8_t *
         NEO_AA_ErrorHeapAlloc();
         return NULL;
     }
+    memset(header, 0, sizeof(struct neo_aa_header_impl));
     char *headerData = malloc(encodedSize);
+    if (!headerData) {
+        free(header);
+        NEO_AA_ErrorHeapAlloc();
+        return NULL;
+    }
     memcpy(headerData, data, encodedSize);
     header->encodedData = headerData;
     header->headerSize = encodedSize;
@@ -112,153 +119,146 @@ NeoAAHeader neo_aa_header_create_with_encoded_data(size_t encodedSize, uint8_t *
         header->fieldCount = 0;
         return header;
     }
-    uint32_t *fieldKeys = malloc(sizeof(uint32_t));
-    char *fieldTypes = malloc(1);
-    size_t *fieldKeySizes = malloc(sizeof(size_t));
-    void **fieldKeyValues = malloc(sizeof(void *));
-    /* now, fill with AAFieldKeys */
-    uint32_t currentPos = 6;
+    size_t maxFields = (encodedSize - 6) / 4 + 1;
+    uint32_t *fieldKeys = malloc(sizeof(uint32_t) * maxFields);
+    char *fieldTypes = malloc(maxFields);
+    size_t *fieldKeySizes = malloc(sizeof(size_t) * maxFields);
+    void **fieldKeyValues = calloc(maxFields, sizeof(void *));
+    if (!fieldKeys || !fieldTypes || !fieldKeySizes || !fieldKeyValues) {
+        free(fieldKeys);
+        free(fieldTypes);
+        free(fieldKeySizes);
+        free(fieldKeyValues);
+        free(headerData);
+        free(header);
+        NEO_AA_ErrorHeapAlloc();
+        return NULL;
+    }
     uint32_t fieldCount = 0;
+    size_t currentPos = 6;
     while (currentPos < encodedSize) {
-        fieldCount++;
-        fieldKeys = realloc(fieldKeys, sizeof(uint32_t) * fieldCount);
-        fieldTypes = realloc(fieldTypes, fieldCount);
-        fieldKeySizes = realloc(fieldKeySizes, sizeof(size_t) * fieldCount);
-        fieldKeyValues = realloc(fieldKeyValues, sizeof(void *) * fieldCount);
-        
-        char *currentPointer = headerData + currentPos;
-        dumbHack = *(uint32_t **)&currentPointer;
-        uint32_t fieldKeyPlusSubtype = dumbHack[0];
+        if (encodedSize - currentPos < 4) {
+            goto fail;
+        }
+        uint32_t fieldKeyPlusSubtype;
+        memcpy(&fieldKeyPlusSubtype, headerData + currentPos, sizeof(fieldKeyPlusSubtype));
         fieldKeyPlusSubtype = FLIP_32(fieldKeyPlusSubtype);
         uint32_t fieldKey = (fieldKeyPlusSubtype & 0xffffff00); /* first 3 bytes */
         char fieldKeySubtype = fieldKeyPlusSubtype & 0xff;
         char fieldKeyType;
         size_t fieldKeySize;
         currentPos += 4;
-        
+
         switch (fieldKeySubtype) {
             case '*':
                 fieldKeyType = NEO_AA_FIELD_TYPE_FLAG;
                 fieldKeySize = 0;
                 break;
-                
+
             case '1':
                 fieldKeyType = NEO_AA_FIELD_TYPE_UINT;
                 fieldKeySize = 1;
                 break;
-                
+
             case '2':
                 fieldKeyType = NEO_AA_FIELD_TYPE_UINT;
                 fieldKeySize = 2;
                 break;
-                
+
             case '4':
                 fieldKeyType = NEO_AA_FIELD_TYPE_UINT;
                 fieldKeySize = 4;
                 break;
-                
+
             case '8':
                 fieldKeyType = NEO_AA_FIELD_TYPE_UINT;
                 fieldKeySize = 8;
                 break;
-                
+
             case 'A':
                 fieldKeyType = NEO_AA_FIELD_TYPE_BLOB;
                 fieldKeySize = 2;
                 break;
-                
+
             case 'B':
                 fieldKeyType = NEO_AA_FIELD_TYPE_BLOB;
                 fieldKeySize = 4;
                 break;
-                
+
             case 'C':
                 fieldKeyType = NEO_AA_FIELD_TYPE_BLOB;
                 fieldKeySize = 8;
                 break;
-                
+
             case 'F':
                 fieldKeyType = NEO_AA_FIELD_TYPE_HASH;
                 fieldKeySize = 4;
                 break;
-                
+
             case 'G':
                 fieldKeyType = NEO_AA_FIELD_TYPE_HASH;
                 fieldKeySize = 20;
                 break;
-                
+
             case 'H':
                 fieldKeyType = NEO_AA_FIELD_TYPE_HASH;
                 fieldKeySize = 32;
                 break;
-                
+
             case 'I':
                 fieldKeyType = NEO_AA_FIELD_TYPE_HASH;
                 fieldKeySize = 48;
                 break;
-                
+
             case 'J':
                 fieldKeyType = NEO_AA_FIELD_TYPE_HASH;
                 fieldKeySize = 64;
                 break;
-                
+
             case 'S':
                 fieldKeyType = NEO_AA_FIELD_TYPE_TIMESPEC;
                 fieldKeySize = 8;
                 break;
-                
+
             case 'T':
                 fieldKeyType = NEO_AA_FIELD_TYPE_TIMESPEC;
                 fieldKeySize = 12;
                 break;
-                
+
             case 'P':
                 fieldKeyType = NEO_AA_FIELD_TYPE_STRING;
-                char *sizeCharPtr = currentPointer + 4;
-                uint16_t *sizeShortPtr = *(uint16_t **)&sizeCharPtr;
-                fieldKeySize = sizeShortPtr[0];
-                if (encodedSize-currentPos < fieldKeySize) {
-                    free(fieldKeys);
-                    free(fieldKeySizes);
-                    free(fieldTypes);
-                    free(headerData);
-                    for (unsigned int i = 0; i < fieldCount - 1; i++) {
-                        free(fieldKeyValues[i]);
-                    }
-                    free(fieldKeyValues);
-                    free(header);
+                if (encodedSize - currentPos < 2) {
                     NEO_AA_LogError("string length reached past encodedData\n");
-                    return NULL;
+                    goto fail;
                 }
+                fieldKeySize = (size_t)headerData[currentPos] |
+                               ((size_t)headerData[currentPos + 1] << 8);
                 currentPos += 2;
                 break;
-                
+
             default:
-                free(fieldKeys);
-                free(fieldKeySizes);
-                free(fieldTypes);
-                free(headerData);
-                for (unsigned int i = 0; i < fieldCount - 1; i++) {
-                    free(fieldKeyValues[i]);
-                }
-                free(fieldKeyValues);
-                free(header);
-                NEO_AA_LogErrorF("invalid field subtype (%x)\n",fieldKeyPlusSubtype);
-                return NULL;
+                NEO_AA_LogErrorF("invalid field subtype (%x)\n", fieldKeyPlusSubtype);
+                goto fail;
         }
-        
-        fieldKeys[fieldCount - 1] = fieldKey;
-        fieldTypes[fieldCount - 1] = fieldKeyType;
-        fieldKeySizes[fieldCount - 1] = fieldKeySize;
-        
-        /* make value */
-        uint8_t *fieldKeyValue = malloc(fieldKeySize);
-        /* copy field key to fieldKeyValue */
-        for (size_t i = 0; i < fieldKeySize; i++) {
-            fieldKeyValue[i] = headerData[currentPos + i];
+
+        if (fieldKeySize > encodedSize - currentPos) {
+            NEO_AA_LogError("field value length reached past encodedData\n");
+            goto fail;
         }
-        fieldKeyValues[fieldCount - 1] = fieldKeyValue;
-        
+
+        uint8_t *fieldKeyValue = malloc(fieldKeySize ? fieldKeySize : 1);
+        if (!fieldKeyValue) {
+            NEO_AA_ErrorHeapAlloc();
+            goto fail;
+        }
+        if (fieldKeySize) {
+            memcpy(fieldKeyValue, headerData + currentPos, fieldKeySize);
+        }
+        fieldKeys[fieldCount] = fieldKey;
+        fieldTypes[fieldCount] = fieldKeyType;
+        fieldKeySizes[fieldCount] = fieldKeySize;
+        fieldKeyValues[fieldCount] = fieldKeyValue;
+        fieldCount++;
         currentPos += fieldKeySize;
     }
     header->fieldCount = fieldCount;
@@ -268,6 +268,18 @@ NeoAAHeader neo_aa_header_create_with_encoded_data(size_t encodedSize, uint8_t *
     header->fieldKeySizes = fieldKeySizes;
     header->archiveItem = NULL;
     return header;
+
+fail:
+    free(fieldKeys);
+    free(fieldTypes);
+    free(fieldKeySizes);
+    for (uint32_t i = 0; i < fieldCount; i++) {
+        free(fieldKeyValues[i]);
+    }
+    free(fieldKeyValues);
+    free(headerData);
+    free(header);
+    return NULL;
 }
 
 int neo_aa_header_get_field_key_index(NeoAAHeader header, uint32_t key) {
@@ -648,12 +660,19 @@ NEO_INTERNAL_API static void neo_aa_header_add_field_timespec(NeoAAHeader header
     uint32_t dumbPatchworkFix = FLIP_32(key);
     memcpy(newEncodedData + oldSize, &dumbPatchworkFix, 4);
     newEncodedData[oldSize + 3] = internal_do_not_call_neo_aa_header_subtype_for_field_type_and_size(NEO_AA_FIELD_TYPE_TIMESPEC, fieldSize);
-    memcpy(newEncodedData + oldSize + 4, &value, fieldSize);
+    uint8_t timeValue[12] = {0};
+    uint64_t seconds = (uint64_t)value;
+    memcpy(timeValue, &seconds, sizeof(seconds) < fieldSize ? sizeof(seconds) : fieldSize);
+    memcpy(newEncodedData + oldSize + 4, timeValue, fieldSize);
     header->encodedData = newEncodedData;
     header->headerSize = newSize;
     fieldKeySizes[fieldCount] = fieldSize;
-    uint64_t *fieldValue = malloc(sizeof(time_t));
-    *fieldValue = value;
+    uint8_t *fieldValue = calloc(1, fieldSize);
+    if (!fieldValue) {
+        NEO_AA_ErrorHeapAlloc();
+        return;
+    }
+    memcpy(fieldValue, timeValue, fieldSize);
     newFieldValues[fieldCount] = fieldValue;
     newFieldTypes[fieldCount] = NEO_AA_FIELD_TYPE_TIMESPEC;
     newFieldKeys[fieldCount] = key;
@@ -699,13 +718,16 @@ void neo_aa_header_set_field_timespec(NeoAAHeader header, uint32_t key, size_t f
         return;
     }
     void *valuePtr = header->fieldValues[keyIndex];
+    uint8_t timeValue[12] = {0};
+    uint64_t seconds = (uint64_t)value;
+    memcpy(timeValue, &seconds, sizeof(seconds) < fieldSize ? sizeof(seconds) : fieldSize);
     switch (fieldSize) {
         case 8:
-            *(uint64_t *)valuePtr = value;
+            memcpy(valuePtr, timeValue, 8);
             break;
 
         case 12:
-            *(time_t *)valuePtr = value;
+            memcpy(valuePtr, timeValue, 12);
             break;
             
         default:
@@ -713,7 +735,7 @@ void neo_aa_header_set_field_timespec(NeoAAHeader header, uint32_t key, size_t f
             return;
     }
     void *encodedValuePtr = (uint8_t *)encodedData + encodedDataPos + 4;
-    memcpy(encodedValuePtr, &value, fieldSize);
+    memcpy(encodedValuePtr, timeValue, fieldSize);
 }
 
 void neo_aa_header_remove_field(NeoAAHeader header, uint32_t key) {

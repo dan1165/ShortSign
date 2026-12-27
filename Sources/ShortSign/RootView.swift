@@ -127,18 +127,25 @@ struct RootView: View {
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Button {
-                    model.download()
-                } label: {
-                    if model.isDownloading {
-                        ProgressView()
-                    } else {
+                if model.isDownloading {
+                    ProgressView()
+                    Button {
+                        model.cancelDownload()
+                    } label: {
+                        Image(systemName: "xmark.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Cancel download")
+                } else {
+                    Button {
+                        model.download()
+                    } label: {
                         Image(systemName: "arrow.down.circle")
                     }
+                    .buttonStyle(.borderless)
+                    .disabled(!model.canDownload)
+                    .accessibilityLabel("Download shortcut")
                 }
-                .buttonStyle(.borderless)
-                .disabled(!model.canDownload)
-                .accessibilityLabel("Download shortcut")
             }
         } header: {
             Text("Shortcuts")
@@ -221,6 +228,11 @@ final class SignModel {
     var urlText = ""
     var isDownloading = false
     var certificateTrusted: Bool?
+    private var downloadTask: Task<Void, Never>?
+    private var signedDirectory: URL?
+
+    private static let signedRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ShortSignSigned", isDirectory: true)
 
     var canDownload: Bool {
         !urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -255,6 +267,14 @@ final class SignModel {
         }
     }
 
+    private func resetSignedFiles() {
+        signedURLs = []
+        if let directory = signedDirectory {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        signedDirectory = nil
+    }
+
     func add(_ urls: [URL]) {
         for url in urls {
             let accessing = url.startAccessingSecurityScopedResource()
@@ -273,12 +293,16 @@ final class SignModel {
                 self.error = "\(url.lastPathComponent): \(error.localizedDescription)"
             }
         }
-        signedURLs = []
+        resetSignedFiles()
     }
 
     func remove(at offsets: IndexSet) {
         shortcuts.remove(atOffsets: offsets)
-        signedURLs = []
+        resetSignedFiles()
+    }
+
+    func cancelDownload() {
+        downloadTask?.cancel()
     }
 
     func download() {
@@ -294,14 +318,15 @@ final class SignModel {
 
         error = nil
         isDownloading = true
-
-        Task {
-            defer { isDownloading = false }
+        downloadTask?.cancel()
+        downloadTask = Task {
+            defer {
+                isDownloading = false
+                downloadTask = nil
+            }
             do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    throw HTTPError(status: http.statusCode)
-                }
+                let data = try await LimitedDownload().fetch(url)
+                try Task.checkCancellation()
                 let summary = try ShortcutSigner.summarize(data)
                 shortcuts.append(ShortcutItem(
                     name: summary.name,
@@ -310,8 +335,12 @@ final class SignModel {
                     source: url.host ?? "URL",
                     wasSigned: summary.wasSigned
                 ))
-                signedURLs = []
+                resetSignedFiles()
                 urlText = ""
+            } catch is CancellationError {
+                // User cancelled the download.
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                // User cancelled the download.
             } catch {
                 self.error = error.localizedDescription
             }
@@ -323,8 +352,8 @@ final class SignModel {
         let items = shortcuts
         isSigning = true
         error = nil
-        signedURLs = []
         signProgress = ""
+        resetSignedFiles()
 
         Task {
             defer {
@@ -333,13 +362,14 @@ final class SignModel {
             }
             var urls: [URL] = []
             do {
+                let directory = try makeSignedDirectory()
                 for (index, item) in items.enumerated() {
                     signProgress = items.count > 1 ? "\(index + 1)/\(items.count)" : ""
                     do {
                         let data = try await Task.detached {
                             try ShortcutSigner.sign(item.plist)
                         }.value
-                        urls.append(try write(data, name: item.name))
+                        urls.append(try write(data, name: item.name, in: directory))
                     } catch {
                         throw SignItemError(name: item.name, reason: error.localizedDescription)
                     }
@@ -347,22 +377,179 @@ final class SignModel {
                 signedURLs = urls
                 shareItem = ShareItem(urls: urls)
             } catch {
-                signedURLs = []
+                resetSignedFiles()
                 self.error = error.localizedDescription
             }
         }
     }
 
-    private func write(_ data: Data, name: String) throws -> URL {
-        let safeName = name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    private func makeSignedDirectory() throws -> URL {
+        let root = Self.signedRoot
+        try? FileManager.default.removeItem(at: root)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("\(safeName).shortcut")
+        signedDirectory = directory
+        return directory
+    }
+
+    private func write(_ data: Data, name: String, in directory: URL) throws -> URL {
+        let forbidden = CharacterSet(charactersIn: "/\\:")
+        var safeName = name.components(separatedBy: forbidden).joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if safeName.isEmpty {
+            safeName = "Shortcut"
+        }
+        safeName = String(safeName.prefix(100))
+        var url = directory.appendingPathComponent("\(safeName).shortcut")
+        var counter = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = directory.appendingPathComponent("\(safeName) (\(counter)).shortcut")
+            counter += 1
+        }
         try data.write(to: url, options: .atomic)
         return url
+    }
+}
+
+/// Downloads a response into memory while enforcing a maximum size and
+/// supporting task cancellation.
+private final class LimitedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let maxBytes = 32 * 1024 * 1024
+
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var continuation: CheckedContinuation<Data, Error>?
+    private var session: URLSession?
+    private var failure: Error?
+    private var finished = false
+
+    func fetch(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 120
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        lock.lock()
+        self.session = session
+        lock.unlock()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                self.continuation = continuation
+                lock.unlock()
+                session.dataTask(with: request).resume()
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func cancel() {
+        lock.lock()
+        let session = self.session
+        lock.unlock()
+        session?.invalidateAndCancel()
+    }
+
+    private func finish(_ result: Result<Data, Error>?) {
+        lock.lock()
+        guard !finished, let continuation = continuation else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        self.continuation = nil
+        let session = self.session
+        self.session = nil
+        let outcome = result ?? .success(buffer)
+        lock.unlock()
+        if let session {
+            session.finishTasksAndInvalidate()
+        }
+        continuation.resume(with: outcome)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            setFailure(DownloadError.invalidResponse)
+            completionHandler(.cancel)
+            return
+        }
+        if !(200..<300).contains(http.statusCode) {
+            setFailure(DownloadError.badStatus(http.statusCode))
+            completionHandler(.cancel)
+            return
+        }
+        if http.expectedContentLength > Int64(Self.maxBytes) {
+            setFailure(DownloadError.tooLarge)
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if buffer.count + data.count > Self.maxBytes {
+            failure = DownloadError.tooLarge
+            lock.unlock()
+            session.invalidateAndCancel()
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let recorded = failure
+        lock.unlock()
+        if let recorded {
+            finish(.failure(recorded))
+        } else if let error {
+            if (error as? URLError)?.code == .cancelled {
+                finish(.failure(CancellationError()))
+            } else {
+                finish(.failure(error))
+            }
+        } else {
+            finish(nil)
+        }
+    }
+
+    private func setFailure(_ error: Error) {
+        lock.lock()
+        failure = error
+        lock.unlock()
+    }
+}
+
+enum DownloadError: LocalizedError {
+    case invalidResponse
+    case badStatus(Int)
+    case tooLarge
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResponse:
+            "The server response was not valid."
+        case .badStatus(let status):
+            "The server returned HTTP \(status)."
+        case .tooLarge:
+            "The shortcut file is too large."
+        }
     }
 }
 
@@ -372,14 +559,6 @@ private struct SignItemError: LocalizedError {
 
     var errorDescription: String? {
         "Couldn't sign \(name): \(reason)"
-    }
-}
-
-private struct HTTPError: LocalizedError {
-    let status: Int
-
-    var errorDescription: String? {
-        "The server returned HTTP \(status)."
     }
 }
 

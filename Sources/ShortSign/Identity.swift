@@ -34,7 +34,15 @@ final class SigningIdentityStore: @unchecked Sendable {
             create: true
         )
         let directory = base.appendingPathComponent("Identity", isDirectory: true)
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.complete]
+        )
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        var mutableDirectory = directory
+        try? mutableDirectory.setResourceValues(resourceValues)
 
         let identity = SigningIdentity(
             keyURL: directory.appendingPathComponent("key.dat"),
